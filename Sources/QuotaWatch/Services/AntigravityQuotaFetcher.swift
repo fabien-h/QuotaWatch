@@ -38,6 +38,24 @@ public struct AntigravityQuotaFetcher: Sendable {
         let extensionPort: Int?
     }
 
+    private struct QuotaSummaryEnvelope: Decodable {
+        struct ResponseBody: Decodable {
+            struct Group: Decodable {
+                struct Bucket: Decodable {
+                    let bucketId: String?
+                    let displayName: String?
+                    let window: String?
+                    let remainingFraction: Double?
+                    let resetTime: String?
+                }
+                let displayName: String?
+                let buckets: [Bucket]?
+            }
+            let groups: [Group]?
+        }
+        let response: ResponseBody?
+    }
+
     private struct GetUserStatusResponse: Decodable {
         struct UserStatus: Decodable {
             struct PlanStatus: Decodable {
@@ -75,17 +93,55 @@ public struct AntigravityQuotaFetcher: Sendable {
 
         var lastError: String?
 
-        // 1. Primary (Antigravity 2.x): discover active hub_*.json files in ~/.gemini/antigravity/daemon/
-        let daemonEndpoints = discoverDaemonFileEndpoints()
-        for endpoint in daemonEndpoints {
+        // Build ordered list of candidate endpoints (Antigravity 2.x daemon files first, then legacy ps+lsof)
+        var endpoints = discoverDaemonFileEndpoints()
+        if endpoints.isEmpty {
+            let candidates = await discoverProcesses()
+            for candidate in candidates {
+                let ports = await discoverListeningPorts(pid: candidate.pid, hintPort: candidate.extensionPort)
+                for port in ports {
+                    endpoints.append(EndpointCandidate(scheme: "https", port: port, csrfToken: candidate.csrfToken))
+                    endpoints.append(EndpointCandidate(scheme: "http", port: port, csrfToken: candidate.csrfToken))
+                }
+            }
+        }
+
+        guard !endpoints.isEmpty else {
+            return ProviderQuotaSnapshot(
+                provider: .antigravity,
+                errorMessage: FetchError.serverNotRunning.errorDescription
+            )
+        }
+
+        for endpoint in endpoints {
+            // Try RetrieveUserQuotaSummary first (provides both Weekly and 5-hour buckets)
             do {
-                let data = try await queryGetUserStatus(
+                let summaryData = try await queryRPC(
                     session: session,
-                    scheme: endpoint.scheme,
-                    port: endpoint.port,
-                    csrfToken: endpoint.csrfToken
+                    endpoint: endpoint,
+                    method: "RetrieveUserQuotaSummary"
                 )
-                let snapshot = try Self.parse(data: data)
+                // Best-effort plan name from GetUserStatus
+                let planName: String? = {
+                    return nil
+                }()
+                let fetchedPlanName = await fetchPlanName(session: session, endpoint: endpoint) ?? planName
+                let snapshot = try Self.parseQuotaSummary(data: summaryData, planName: fetchedPlanName)
+                if snapshot.hasData {
+                    return snapshot
+                }
+            } catch {
+                lastError = error.localizedDescription
+            }
+
+            // Fallback to GetUserStatus for older Antigravity versions
+            do {
+                let statusData = try await queryRPC(
+                    session: session,
+                    endpoint: endpoint,
+                    method: "GetUserStatus"
+                )
+                let snapshot = try Self.parse(data: statusData)
                 if snapshot.hasData {
                     return snapshot
                 }
@@ -94,34 +150,100 @@ public struct AntigravityQuotaFetcher: Sendable {
             }
         }
 
-        // 2. Fallback (legacy Antigravity 1.x / IDE extension): inspect process args for --csrf_token
-        let candidates = await discoverProcesses()
-        for candidate in candidates {
-            let ports = await discoverListeningPorts(pid: candidate.pid, hintPort: candidate.extensionPort)
-            for port in ports {
-                for scheme in ["https", "http"] {
-                    do {
-                        let data = try await queryGetUserStatus(
-                            session: session,
-                            scheme: scheme,
-                            port: port,
-                            csrfToken: candidate.csrfToken
-                        )
-                        let snapshot = try Self.parse(data: data)
-                        if snapshot.hasData {
-                            return snapshot
-                        }
-                    } catch {
-                        lastError = error.localizedDescription
-                    }
+        return ProviderQuotaSnapshot(
+            provider: .antigravity,
+            errorMessage: lastError ?? FetchError.serverNotRunning.errorDescription
+        )
+    }
+
+    /// Parses `RetrieveUserQuotaSummary` response containing both weekly and 5-hour buckets per model group.
+    public static func parseQuotaSummary(
+        data: Data,
+        planName: String? = nil,
+        now: Date = Date()
+    ) throws -> ProviderQuotaSnapshot {
+        let decoded = try JSONDecoder().decode(QuotaSummaryEnvelope.self, from: data)
+        let groups = decoded.response?.groups ?? []
+
+        // Prefer the Gemini group as the primary group
+        let primaryIdx = groups.firstIndex {
+            ($0.displayName ?? "").localizedCaseInsensitiveContains("gemini")
+        } ?? 0
+
+        var weeklyWindow: QuotaWindow?
+        var shortTermWindow: QuotaWindow?
+        var extras: [QuotaWindow] = []
+
+        for (idx, group) in groups.enumerated() {
+            let groupShort = shortGroupName(group.displayName)
+            let buckets = group.buckets ?? []
+
+            let weeklyBucket = buckets.first { ($0.window ?? "").lowercased() == "weekly" }
+            let fiveHourBucket = buckets.first {
+                let w = ($0.window ?? "").lowercased()
+                return w == "5h" || w.contains("5") || w.contains("hour")
+            }
+
+            if idx == primaryIdx {
+                if let wb = weeklyBucket, let frac = wb.remainingFraction {
+                    weeklyWindow = QuotaWindow(
+                        id: wb.bucketId ?? "ag-primary-weekly",
+                        label: "Weekly (\(groupShort))",
+                        kind: .weekly,
+                        remainingPercent: frac * 100.0,
+                        resetsAt: DurationFormatter.parseISO8601(wb.resetTime)
+                    )
+                }
+                if let fb = fiveHourBucket, let frac = fb.remainingFraction {
+                    shortTermWindow = QuotaWindow(
+                        id: fb.bucketId ?? "ag-primary-5h",
+                        label: "5-hour (\(groupShort))",
+                        kind: .shortTerm,
+                        remainingPercent: frac * 100.0,
+                        resetsAt: DurationFormatter.parseISO8601(fb.resetTime)
+                    )
+                }
+            } else {
+                if let wb = weeklyBucket, let frac = wb.remainingFraction {
+                    extras.append(QuotaWindow(
+                        id: wb.bucketId ?? "ag-extra-weekly-\(idx)",
+                        label: "Weekly (\(groupShort))",
+                        kind: .modelSpecific,
+                        remainingPercent: frac * 100.0,
+                        resetsAt: DurationFormatter.parseISO8601(wb.resetTime)
+                    ))
+                } else if let fb = fiveHourBucket, let frac = fb.remainingFraction {
+                    extras.append(QuotaWindow(
+                        id: fb.bucketId ?? "ag-extra-5h-\(idx)",
+                        label: "5-hour (\(groupShort))",
+                        kind: .modelSpecific,
+                        remainingPercent: frac * 100.0,
+                        resetsAt: DurationFormatter.parseISO8601(fb.resetTime)
+                    ))
                 }
             }
         }
 
         return ProviderQuotaSnapshot(
             provider: .antigravity,
-            errorMessage: lastError ?? FetchError.serverNotRunning.errorDescription
+            planName: planName,
+            weeklyWindow: weeklyWindow,
+            shortTermWindow: shortTermWindow,
+            extraWindows: extras,
+            fetchedAt: now
         )
+    }
+
+    private static func shortGroupName(_ displayName: String?) -> String {
+        guard let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return "Models"
+        }
+        let lower = name.lowercased()
+        if lower.contains("gemini") { return "Gemini" }
+        if lower.contains("claude") && lower.contains("gpt") { return "Claude / GPT" }
+        if lower.contains("claude") { return "Claude" }
+        if lower.contains("gpt") { return "GPT" }
+        return name
     }
 
     public static func parse(data: Data, now: Date = Date()) throws -> ProviderQuotaSnapshot {
@@ -132,7 +254,6 @@ public struct AntigravityQuotaFetcher: Sendable {
 
         let configs = userStatus?.cascadeModelConfigData?.clientModelConfigs ?? []
 
-        // Group models into distinct quota pools (models sharing identical remainingFraction + resetTime).
         struct PoolGroup {
             var labels: [String]
             let remainingPercent: Double
@@ -252,6 +373,15 @@ public struct AntigravityQuotaFetcher: Sendable {
         return "\(labels[0]) +\(labels.count - 1)"
     }
 
+    private func fetchPlanName(session: URLSession, endpoint: EndpointCandidate) async -> String? {
+        guard let data = try? await queryRPC(session: session, endpoint: endpoint, method: "GetUserStatus"),
+              let decoded = try? JSONDecoder().decode(GetUserStatusResponse.self, from: data) else {
+            return nil
+        }
+        return decoded.userStatus?.planStatus?.planInfo?.planDisplayName
+            ?? decoded.userStatus?.planStatus?.planInfo?.planName
+    }
+
     private func discoverDaemonFileEndpoints() -> [EndpointCandidate] {
         let daemonDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/daemon")
@@ -280,7 +410,6 @@ public struct AntigravityQuotaFetcher: Sendable {
                 continue
             }
 
-            // Skip stale daemon files whose PID is no longer alive
             if let pid = info.pid, pid > 0, !isProcessAlive(pid: pid) {
                 continue
             }
@@ -370,13 +499,12 @@ public struct AntigravityQuotaFetcher: Sendable {
         return ports
     }
 
-    private func queryGetUserStatus(
+    private func queryRPC(
         session: URLSession,
-        scheme: String,
-        port: Int,
-        csrfToken: String
+        endpoint: EndpointCandidate,
+        method: String
     ) async throws -> Data {
-        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
+        guard let url = URL(string: "\(endpoint.scheme)://127.0.0.1:\(endpoint.port)/exa.language_server_pb.LanguageServerService/\(method)") else {
             throw FetchError.requestFailed("Invalid localhost URL")
         }
 
@@ -385,8 +513,8 @@ public struct AntigravityQuotaFetcher: Sendable {
         request.timeoutInterval = 3.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-        request.setValue(csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-        request.setValue(csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
+        request.setValue(endpoint.csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+        request.setValue(endpoint.csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
         request.httpBody = Data("""
         {"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}
         """.utf8)

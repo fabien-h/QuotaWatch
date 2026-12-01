@@ -109,6 +109,59 @@ struct QuotaParsingTests {
         #expect(snap.extraWindows.isEmpty)
     }
 
+    @Test("Parses Antigravity RetrieveUserQuotaSummary weekly and 5-hour buckets")
+    func parseAntigravityQuotaSummary() throws {
+        let now = ISO8601DateFormatter().date(from: "2026-12-01T21:37:00Z")!
+        let json = """
+        {
+          "response": {
+            "groups": [
+              {
+                "displayName": "Gemini Models",
+                "buckets": [
+                  {
+                    "bucketId": "gemini-weekly",
+                    "displayName": "Weekly Limit Remaining",
+                    "window": "weekly",
+                    "remainingFraction": 0.84,
+                    "resetTime": "2026-12-08T15:39:17Z"
+                  },
+                  {
+                    "bucketId": "gemini-5h",
+                    "displayName": "Five Hour Limit Remaining",
+                    "window": "5h",
+                    "remainingFraction": 0.99,
+                    "resetTime": "2026-12-02T01:39:17Z"
+                  }
+                ]
+              },
+              {
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                  {
+                    "bucketId": "3p-weekly",
+                    "displayName": "Weekly Limit Remaining",
+                    "window": "weekly",
+                    "remainingFraction": 0.75
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        let snap = try AntigravityQuotaFetcher.parseQuotaSummary(data: Data(json.utf8), planName: "Pro", now: now)
+        #expect(snap.provider == .antigravity)
+        #expect(snap.planName == "Pro")
+        #expect(snap.weeklyWindow?.label == "Weekly (Gemini)")
+        #expect(snap.weeklyWindow?.remainingInt == 84)
+        #expect(snap.shortTermWindow?.label == "5-hour (Gemini)")
+        #expect(snap.shortTermWindow?.remainingInt == 99)
+        #expect(snap.extraWindows.count == 1)
+        #expect(snap.extraWindows.first?.label == "Weekly (Claude / GPT)")
+        #expect(snap.extraWindows.first?.remainingInt == 75)
+    }
+
     @Test("Formats human-readable reset countdowns")
     func formatCountdowns() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
