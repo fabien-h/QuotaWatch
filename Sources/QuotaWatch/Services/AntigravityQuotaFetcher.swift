@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct AntigravityQuotaFetcher: Sendable {
@@ -16,6 +17,19 @@ public struct AntigravityQuotaFetcher: Sendable {
                 return "Antigravity error: \(detail)"
             }
         }
+    }
+
+    private struct DaemonFile: Decodable {
+        let pid: Int?
+        let httpPort: Int?
+        let httpsPort: Int?
+        let csrfToken: String?
+    }
+
+    private struct EndpointCandidate {
+        let scheme: String
+        let port: Int
+        let csrfToken: String
     }
 
     private struct ProcessCandidate {
@@ -56,19 +70,32 @@ public struct AntigravityQuotaFetcher: Sendable {
     public init() {}
 
     public func fetch() async -> ProviderQuotaSnapshot {
-        let candidates = await discoverProcesses()
-        guard !candidates.isEmpty else {
-            return ProviderQuotaSnapshot(
-                provider: .antigravity,
-                errorMessage: FetchError.serverNotRunning.errorDescription
-            )
-        }
-
         let session = makeLocalhostSession()
         defer { session.invalidateAndCancel() }
 
-        var lastError = FetchError.noListeningPort.localizedDescription
+        var lastError: String?
 
+        // 1. Primary (Antigravity 2.x): discover active hub_*.json files in ~/.gemini/antigravity/daemon/
+        let daemonEndpoints = discoverDaemonFileEndpoints()
+        for endpoint in daemonEndpoints {
+            do {
+                let data = try await queryGetUserStatus(
+                    session: session,
+                    scheme: endpoint.scheme,
+                    port: endpoint.port,
+                    csrfToken: endpoint.csrfToken
+                )
+                let snapshot = try Self.parse(data: data)
+                if snapshot.hasData {
+                    return snapshot
+                }
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+
+        // 2. Fallback (legacy Antigravity 1.x / IDE extension): inspect process args for --csrf_token
+        let candidates = await discoverProcesses()
         for candidate in candidates {
             let ports = await discoverListeningPorts(pid: candidate.pid, hintPort: candidate.extensionPort)
             for port in ports {
@@ -93,7 +120,7 @@ public struct AntigravityQuotaFetcher: Sendable {
 
         return ProviderQuotaSnapshot(
             provider: .antigravity,
-            errorMessage: lastError
+            errorMessage: lastError ?? FetchError.serverNotRunning.errorDescription
         )
     }
 
@@ -131,7 +158,6 @@ public struct AntigravityQuotaFetcher: Sendable {
             }
         }
 
-        // Convert groups into QuotaWindows
         let poolWindows: [QuotaWindow] = groups.enumerated().map { idx, group in
             let title = summarizePoolLabels(group.labels)
             let isLongWindow: Bool = {
@@ -147,7 +173,6 @@ public struct AntigravityQuotaFetcher: Sendable {
             )
         }
 
-        // Choose headline weekly vs short-term vs extra pools
         let longPools = poolWindows.filter { $0.kind == .weekly }
         let shortPools = poolWindows.filter { $0.kind == .shortTerm }
 
@@ -167,7 +192,6 @@ public struct AntigravityQuotaFetcher: Sendable {
             shortTerm = shortPools.first
             extras.append(contentsOf: shortPools.dropFirst())
         } else {
-            // If all pools currently have <=12h reset times, promote the primary Gemini pool (or first pool) to headline
             let primaryIdx = shortPools.firstIndex(where: { $0.label.localizedCaseInsensitiveContains("gemini") }) ?? 0
             if !shortPools.isEmpty {
                 let primary = shortPools[primaryIdx]
@@ -228,6 +252,56 @@ public struct AntigravityQuotaFetcher: Sendable {
         return "\(labels[0]) +\(labels.count - 1)"
     }
 
+    private func discoverDaemonFileEndpoints() -> [EndpointCandidate] {
+        let daemonDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity/daemon")
+
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: daemonDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let sorted = files
+            .filter { $0.pathExtension == "json" }
+            .sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return da > db
+            }
+
+        var endpoints: [EndpointCandidate] = []
+        for file in sorted {
+            guard let data = try? Data(contentsOf: file),
+                  let info = try? JSONDecoder().decode(DaemonFile.self, from: data),
+                  let token = info.csrfToken, !token.isEmpty else {
+                continue
+            }
+
+            // Skip stale daemon files whose PID is no longer alive
+            if let pid = info.pid, pid > 0, !isProcessAlive(pid: pid) {
+                continue
+            }
+
+            if let httpPort = info.httpPort, httpPort > 0 {
+                endpoints.append(EndpointCandidate(scheme: "http", port: httpPort, csrfToken: token))
+            }
+            if let httpsPort = info.httpsPort, httpsPort > 0 {
+                endpoints.append(EndpointCandidate(scheme: "https", port: httpsPort, csrfToken: token))
+            }
+        }
+        return endpoints
+    }
+
+    private func isProcessAlive(pid: Int) -> Bool {
+        if kill(pid_t(pid), 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
     private func discoverProcesses() async -> [ProcessCandidate] {
         let output = await ShellRunner.run(
             executable: "/bin/ps",
@@ -248,7 +322,6 @@ public struct AntigravityQuotaFetcher: Sendable {
             guard let token = extractFlag("--csrf_token", from: args) else { continue }
             let extPort = extractFlag("--extension_server_port", from: args).flatMap(Int.init)
 
-            // Prioritize Antigravity processes first
             let candidate = ProcessCandidate(pid: pid, csrfToken: token, extensionPort: extPort)
             if args.localizedCaseInsensitiveContains("antigravity") {
                 results.insert(candidate, at: 0)
@@ -260,7 +333,6 @@ public struct AntigravityQuotaFetcher: Sendable {
     }
 
     private func extractFlag(_ flag: String, from args: String) -> String? {
-        // Handles both `--flag value` and `--flag=value`
         if let range = args.range(of: "\(flag)=") {
             let rest = args[range.upperBound...]
             return String(rest.prefix(while: { !$0.isWhitespace }))
@@ -314,6 +386,7 @@ public struct AntigravityQuotaFetcher: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
         request.setValue(csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+        request.setValue(csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
         request.httpBody = Data("""
         {"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}
         """.utf8)

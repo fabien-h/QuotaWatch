@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 public struct ClaudeQuotaFetcher: Sendable {
     public enum FetchError: LocalizedError, Sendable {
@@ -11,11 +12,11 @@ public struct ClaudeQuotaFetcher: Sendable {
         public var errorDescription: String? {
             switch self {
             case .missingCredentials:
-                return "Not signed in to Claude Code"
+                return "Not signed in — run `claude auth login`"
             case .rateLimited:
                 return "Rate limited (429) — backing off"
             case .unauthorized:
-                return "Session expired — run `claude` to refresh"
+                return "Session expired — run `claude auth login`"
             case .httpError(let code):
                 return "HTTP \(code) from Anthropic"
             case .invalidPayload:
@@ -165,11 +166,17 @@ public struct ClaudeQuotaFetcher: Sendable {
     }
 
     private func loadCredentials() async -> LoadedCredentials? {
-        // 1. Try macOS Keychain ("Claude Code-credentials")
+        // 1. Try native macOS Keychain lookup first (fast, no subprocess stall)
+        if let raw = readKeychainNative(),
+           let parsed = Self.extractCredentials(from: raw) {
+            return parsed
+        }
+
+        // 2. Fallback to /usr/bin/security with generous timeout
         let output = await ShellRunner.run(
             executable: "/usr/bin/security",
             arguments: ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
-            timeoutSeconds: 4.0
+            timeoutSeconds: 15.0
         )
         if output.exitCode == 0 {
             let trimmed = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -178,7 +185,7 @@ public struct ClaudeQuotaFetcher: Sendable {
             }
         }
 
-        // 2. Fallback to ~/.claude/.credentials.json
+        // 3. Fallback to ~/.claude/.credentials.json
         let fileURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/.credentials.json")
         if let raw = try? String(contentsOf: fileURL, encoding: .utf8),
@@ -187,6 +194,23 @@ public struct ClaudeQuotaFetcher: Sendable {
         }
 
         return nil
+    }
+
+    private func readKeychainNative() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "Claude Code-credentials",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return str.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func extractCredentials(from raw: String) -> LoadedCredentials? {
