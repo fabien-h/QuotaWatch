@@ -204,13 +204,10 @@ private struct ProviderCardView: View {
                     QuotaWindowRow(window: weekly, now: now, isPrimary: true)
                 }
 
-                if let shortTerm = snapshot.shortTermWindow {
-                    QuotaWindowRow(window: shortTerm, now: now, isPrimary: snapshot.weeklyWindow == nil)
-                }
-
-                if !snapshot.extraWindows.isEmpty {
-                    VStack(spacing: 5) {
-                        ForEach(snapshot.extraWindows) { extra in
+                let weeklyExtras = snapshot.extraWindows.filter { $0.kind != .shortTerm }
+                if !weeklyExtras.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(weeklyExtras) { extra in
                             QuotaWindowRow(window: extra, now: now, isPrimary: false)
                         }
                     }
