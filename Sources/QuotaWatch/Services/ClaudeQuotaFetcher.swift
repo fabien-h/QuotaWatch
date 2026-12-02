@@ -166,13 +166,9 @@ public struct ClaudeQuotaFetcher: Sendable {
     }
 
     private func loadCredentials() async -> LoadedCredentials? {
-        // 1. Try native macOS Keychain lookup first (fast, no subprocess stall)
-        if let raw = readKeychainNative(),
-           let parsed = Self.extractCredentials(from: raw) {
-            return parsed
-        }
-
-        // 2. Fallback to /usr/bin/security with generous timeout
+        // 1. Try /usr/bin/security first — it is Apple-signed and already trusted
+        //    on the "Claude Code-credentials" Keychain ACL, avoiding password prompts
+        //    for ad-hoc signed builds.
         let output = await ShellRunner.run(
             executable: "/usr/bin/security",
             arguments: ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
@@ -185,11 +181,17 @@ public struct ClaudeQuotaFetcher: Sendable {
             }
         }
 
-        // 3. Fallback to ~/.claude/.credentials.json
+        // 2. Fallback to ~/.claude/.credentials.json
         let fileURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/.credentials.json")
         if let raw = try? String(contentsOf: fileURL, encoding: .utf8),
            let parsed = Self.extractCredentials(from: raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return parsed
+        }
+
+        // 3. Final fallback to native SecItemCopyMatching
+        if let raw = readKeychainNative(),
+           let parsed = Self.extractCredentials(from: raw) {
             return parsed
         }
 
