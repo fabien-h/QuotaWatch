@@ -6,6 +6,7 @@ APP_NAME="QuotaWatch"
 BUNDLE_DIR="$ROOT_DIR/build/${APP_NAME}.app"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 if [[ "${1:-}" != "--skip-build" ]]; then
   echo "Building ${APP_NAME} (release)..."
@@ -21,9 +22,13 @@ fi
 
 echo "Assembling ${BUNDLE_DIR}..."
 rm -rf "$BUNDLE_DIR"
-mkdir -p "$MACOS_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/${APP_NAME}"
 chmod +x "$MACOS_DIR/${APP_NAME}"
+
+if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
+  cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,6 +47,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <string>QuotaWatch</string>
     <key>CFBundleDisplayName</key>
     <string>QuotaWatch</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
