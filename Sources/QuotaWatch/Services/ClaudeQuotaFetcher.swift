@@ -12,11 +12,11 @@ public struct ClaudeQuotaFetcher: Sendable {
         public var errorDescription: String? {
             switch self {
             case .missingCredentials:
-                return "Not signed in — run `claude auth login`"
+                return "Not signed in to Claude Code"
             case .rateLimited:
                 return "Rate limited (429) — backing off"
             case .unauthorized:
-                return "Session expired — run `claude auth login`"
+                return "Session expired"
             case .httpError(let code):
                 return "HTTP \(code) from Anthropic"
             case .invalidPayload:
@@ -57,7 +57,8 @@ public struct ClaudeQuotaFetcher: Sendable {
         guard let creds = await loadCredentials() else {
             return ProviderQuotaSnapshot(
                 provider: .claude,
-                errorMessage: FetchError.missingCredentials.errorDescription
+                errorMessage: FetchError.missingCredentials.errorDescription,
+                needsSignIn: true
             )
         }
 
@@ -86,7 +87,8 @@ public struct ClaudeQuotaFetcher: Sendable {
                 return ProviderQuotaSnapshot(
                     provider: .claude,
                     planName: creds.planName,
-                    errorMessage: FetchError.unauthorized.errorDescription
+                    errorMessage: FetchError.unauthorized.errorDescription,
+                    needsSignIn: true
                 )
             case 429:
                 return ProviderQuotaSnapshot(

@@ -10,9 +10,9 @@ public struct CodexQuotaFetcher: Sendable {
         public var errorDescription: String? {
             switch self {
             case .missingAuth:
-                return "Not signed in — run `codex login`"
+                return "Not signed in to Codex"
             case .unauthorized:
-                return "Session expired — run `codex login`"
+                return "Session expired"
             case .httpError(let code):
                 return "HTTP \(code) from OpenAI"
             case .invalidPayload:
@@ -61,7 +61,8 @@ public struct CodexQuotaFetcher: Sendable {
         guard let (token, accountId) = loadAuth() else {
             return ProviderQuotaSnapshot(
                 provider: .codex,
-                errorMessage: FetchError.missingAuth.errorDescription
+                errorMessage: FetchError.missingAuth.errorDescription,
+                needsSignIn: true
             )
         }
 
@@ -91,7 +92,8 @@ public struct CodexQuotaFetcher: Sendable {
             case 401, 403:
                 return ProviderQuotaSnapshot(
                     provider: .codex,
-                    errorMessage: FetchError.unauthorized.errorDescription
+                    errorMessage: FetchError.unauthorized.errorDescription,
+                    needsSignIn: true
                 )
             default:
                 return ProviderQuotaSnapshot(

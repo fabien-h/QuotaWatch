@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ServiceManagement
 import SwiftUI
@@ -20,6 +21,7 @@ public enum MenuBarDisplayMode: String, CaseIterable, Identifiable {
 public final class QuotaStore: ObservableObject {
     @Published public private(set) var snapshots: [ProviderID: ProviderQuotaSnapshot] = [:]
     @Published public private(set) var isRefreshing: Bool = false
+    @Published public private(set) var signingInProviders: Set<ProviderID> = []
     @Published public private(set) var lastRefreshedAt: Date?
     @Published public private(set) var now: Date = Date()
 
@@ -90,7 +92,8 @@ public final class QuotaStore: ObservableObject {
             } else if let previous = snapshots[fresh.provider], previous.hasData {
                 // Keep last known good values visible (marked stale) alongside the latest error hint
                 snapshots[fresh.provider] = previous.markedStale(
-                    withError: fresh.errorMessage ?? "Unable to refresh"
+                    withError: fresh.errorMessage ?? "Unable to refresh",
+                    needsSignIn: fresh.needsSignIn
                 )
             } else {
                 snapshots[fresh.provider] = fresh
@@ -101,6 +104,40 @@ public final class QuotaStore: ObservableObject {
         lastRefreshedAt = currentTime
         now = currentTime
         saveCache()
+    }
+
+    public func signIn(provider: ProviderID) async {
+        guard !signingInProviders.contains(provider) else { return }
+        signingInProviders.insert(provider)
+        defer { signingInProviders.remove(provider) }
+
+        switch provider {
+        case .claude:
+            guard let bin = await ShellRunner.resolveExecutable(named: "claude") else { return }
+            _ = await ShellRunner.run(
+                executable: bin,
+                arguments: ["auth", "login", "--claudeai"],
+                timeoutSeconds: 180
+            )
+            await refreshAll()
+
+        case .codex:
+            guard let bin = await ShellRunner.resolveExecutable(named: "codex") else { return }
+            _ = await ShellRunner.run(
+                executable: bin,
+                arguments: ["login"],
+                timeoutSeconds: 180
+            )
+            await refreshAll()
+
+        case .antigravity:
+            let appURL = URL(fileURLWithPath: "/Applications/Antigravity.app")
+            if FileManager.default.fileExists(atPath: appURL.path) {
+                NSWorkspace.shared.open(appURL)
+                try? await Task.sleep(for: .seconds(4))
+                await refreshAll()
+            }
+        }
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {

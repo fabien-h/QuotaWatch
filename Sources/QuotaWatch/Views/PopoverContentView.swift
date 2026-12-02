@@ -20,7 +20,11 @@ public struct PopoverContentView: View {
                     ForEach(ProviderID.allCases) { provider in
                         ProviderCardView(
                             snapshot: store.snapshot(for: provider),
-                            now: store.now
+                            now: store.now,
+                            isSigningIn: store.signingInProviders.contains(provider),
+                            onSignIn: {
+                                Task { await store.signIn(provider: provider) }
+                            }
                         )
                     }
                 }
@@ -166,6 +170,8 @@ public struct PopoverContentView: View {
 private struct ProviderCardView: View {
     let snapshot: ProviderQuotaSnapshot
     let now: Date
+    let isSigningIn: Bool
+    let onSignIn: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -215,22 +221,63 @@ private struct ProviderCardView: View {
                 }
 
                 if let error = snapshot.errorMessage, snapshot.isStale {
-                    Text("Cached · \(error)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
-                        .lineLimit(2)
+                    HStack(spacing: 8) {
+                        Text("Cached · \(error)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                            .lineLimit(2)
+
+                        Spacer(minLength: 4)
+
+                        if snapshot.needsSignIn {
+                            signInButton
+                        }
+                    }
                 }
             } else {
-                Text(snapshot.errorMessage ?? "No quota data available")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                HStack(spacing: 8) {
+                    Text(snapshot.errorMessage ?? "No quota data available")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+
+                    Spacer(minLength: 4)
+
+                    if snapshot.needsSignIn {
+                        signInButton
+                    }
+                }
             }
         }
         .padding(10)
         .background(Color.primary.opacity(0.045))
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .opacity(snapshot.isStale ? 0.82 : 1.0)
+        .opacity(snapshot.isStale ? 0.88 : 1.0)
+    }
+
+    @ViewBuilder
+    private var signInButton: some View {
+        Button(action: onSignIn) {
+            HStack(spacing: 4) {
+                if isSigningIn {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Signing in…")
+                } else {
+                    Image(systemName: "person.badge.key")
+                        .font(.system(size: 10))
+                    Text("Sign in")
+                }
+            }
+            .font(.system(size: 10.5, weight: .medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(snapshot.provider.accentColor.opacity(0.18))
+            .foregroundStyle(snapshot.provider.accentColor)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isSigningIn)
     }
 }
 

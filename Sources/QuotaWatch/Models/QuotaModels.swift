@@ -84,6 +84,7 @@ public struct ProviderQuotaSnapshot: Identifiable, Codable, Equatable, Sendable 
     public let fetchedAt: Date
     public let errorMessage: String?
     public let isStale: Bool
+    public let needsSignIn: Bool
 
     public init(
         provider: ProviderID,
@@ -93,7 +94,8 @@ public struct ProviderQuotaSnapshot: Identifiable, Codable, Equatable, Sendable 
         extraWindows: [QuotaWindow] = [],
         fetchedAt: Date = Date(),
         errorMessage: String? = nil,
-        isStale: Bool = false
+        isStale: Bool = false,
+        needsSignIn: Bool = false
     ) {
         self.provider = provider
         self.planName = planName
@@ -103,6 +105,24 @@ public struct ProviderQuotaSnapshot: Identifiable, Codable, Equatable, Sendable 
         self.fetchedAt = fetchedAt
         self.errorMessage = errorMessage
         self.isStale = isStale
+        self.needsSignIn = needsSignIn
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case provider, planName, weeklyWindow, shortTermWindow, extraWindows, fetchedAt, errorMessage, isStale, needsSignIn
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.provider = try c.decode(ProviderID.self, forKey: .provider)
+        self.planName = try c.decodeIfPresent(String.self, forKey: .planName)
+        self.weeklyWindow = try c.decodeIfPresent(QuotaWindow.self, forKey: .weeklyWindow)
+        self.shortTermWindow = try c.decodeIfPresent(QuotaWindow.self, forKey: .shortTermWindow)
+        self.extraWindows = try c.decodeIfPresent([QuotaWindow].self, forKey: .extraWindows) ?? []
+        self.fetchedAt = try c.decodeIfPresent(Date.self, forKey: .fetchedAt) ?? Date()
+        self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.isStale = try c.decodeIfPresent(Bool.self, forKey: .isStale) ?? false
+        self.needsSignIn = try c.decodeIfPresent(Bool.self, forKey: .needsSignIn) ?? false
     }
 
     /// Primary headline window shown in the menu bar (prefers weekly, falls back to short-term or first extra).
@@ -114,7 +134,7 @@ public struct ProviderQuotaSnapshot: Identifiable, Codable, Equatable, Sendable 
         weeklyWindow != nil || shortTermWindow != nil || !extraWindows.isEmpty
     }
 
-    public func markedStale(withError message: String) -> ProviderQuotaSnapshot {
+    public func markedStale(withError message: String, needsSignIn: Bool = false) -> ProviderQuotaSnapshot {
         ProviderQuotaSnapshot(
             provider: provider,
             planName: planName,
@@ -123,7 +143,8 @@ public struct ProviderQuotaSnapshot: Identifiable, Codable, Equatable, Sendable 
             extraWindows: extraWindows,
             fetchedAt: fetchedAt,
             errorMessage: message,
-            isStale: true
+            isStale: true,
+            needsSignIn: needsSignIn
         )
     }
 }

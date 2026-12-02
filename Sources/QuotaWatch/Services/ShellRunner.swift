@@ -51,4 +51,30 @@ enum ShellRunner {
             }
         }
     }
+
+    static func resolveExecutable(named name: String) async -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/\(name)",
+            "\(home)/.volta/bin/\(name)",
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            "\(home)/.npm-global/bin/\(name)",
+            "\(home)/.bun/bin/\(name)"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+
+        let output = await run(
+            executable: "/bin/zsh",
+            arguments: ["-lc", "command -v \(name)"],
+            timeoutSeconds: 4.0
+        )
+        let resolved = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if output.exitCode == 0, !resolved.isEmpty, FileManager.default.isExecutableFile(atPath: resolved) {
+            return resolved
+        }
+        return nil
+    }
 }
